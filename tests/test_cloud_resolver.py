@@ -238,8 +238,7 @@ class CloudResolverTests(unittest.TestCase):
     def test_cloud_resolver_diagnostics_default_off_and_redact_credentials(self):
         self.assertFalse(APP.cloud_resolver_diagnostic_enabled())
         self.assertFalse(APP.cloud_resolver_diagnostic_log("must_not_write", {"value": "ignored"}))
-        self.assertTrue(APP.CLOUD_RESOLVER_DIAGNOSTIC_LOG_PATH.exists())
-        self.assertEqual(APP.CLOUD_RESOLVER_DIAGNOSTIC_LOG_PATH.read_text(encoding="utf-8"), "")
+        self.assertFalse(APP.CLOUD_RESOLVER_DIAGNOSTIC_LOG_PATH.exists())
 
         APP.write_system_settings({"cloudResolverDiagnosticsEnabled": True})
         self.assertTrue(APP.cloud_resolver_diagnostic_log("redaction_test", {
@@ -389,15 +388,14 @@ class CloudResolverTests(unittest.TestCase):
     def test_provider_recognition_and_tianyi_uses_aggregate_parser(self):
         self.assertEqual(RESOLVER._provider_for("https://cloud.189.cn/t/6VvEryMnyYZz")[0], "tianyi")
         self.assertEqual(RESOLVER._provider_for("https://www.lanzout.com/b00uzq6ra")[0], "lanzou")
+        self.assertEqual(RESOLVER._provider_for("https://www.ilanzou.com/s/qCpyZNfbU")[0], "lanzou")
+        self.assertTrue(RESOLVER._allowed_lanzou_host("https://www.ilanzou.com/s/qCpyZNfbU"))
         self.grant("alice", ["tianyi"])
         def qaiu_reply(path, params=None, api_key="", require_api_key=True):
-            if path == "/v2/linkInfo":
-                self.assertEqual(api_key, "")
-                return {"data": {"shareLinkInfo": {"panName": "天翼云盘", "type": "tianyi"}}}
-            if path == "/v2/getFileList":
+            if path == "/json/parser":
                 self.assertEqual(api_key, self.qaiu_key)
-                return {"data": [{"fileId": "f1", "fileName": "demo.zip", "size": 10,
-                                  "fileType": "file", "parserUrl": "https://download.example/demo.zip"}]}
+                return {"data": {"directLink": "https://download.example/demo.zip",
+                                  "fileInfo": {"fileId": "f1", "fileName": "demo.zip", "size": 10}}}
             self.fail(f"Unexpected aggregate API path: {path}")
 
         with patch.object(RESOLVER, "_qaiu_request", side_effect=qaiu_reply) as parser:
@@ -410,8 +408,8 @@ class CloudResolverTests(unittest.TestCase):
         saved_task = RESOLVER._load(APP)["tasks"][0]
         self.assertEqual(saved_task["files"][0]["downloadUrl"], "https://download.example/demo.zip")
         self.assertEqual(saved_task["files"][0]["resolverType"], "qaiu")
-        self.assertEqual(parser.call_count, 2)
-        self.assertEqual([call.args[0] for call in parser.call_args_list], ["/v2/linkInfo", "/v2/getFileList"])
+        self.assertEqual(parser.call_count, 1)
+        self.assertEqual([call.args[0] for call in parser.call_args_list], ["/json/parser"])
 
     def test_parse_endpoint_returns_before_upstream_work_finishes(self):
         self.grant("alice", ["tianyi"])
@@ -493,15 +491,14 @@ class CloudResolverTests(unittest.TestCase):
             )
         self.assertEqual(files[0]["name"], "file.exe")
         self.assertEqual(calls[0][1]["pwd"], "abat")
-        self.assertEqual(calls[1][1]["pwd"], "abat")
+        self.assertEqual(len(calls), 1)
 
-    def test_xiaofeiji_falls_back_to_official_listing_when_aggregate_is_unavailable(self):
-        official_files = [{"id": "f1", "name": "demo.exe", "type": "file", "downloadUrl": ""}]
+    def test_xiaofeiji_failure_stays_explicit_without_browser_listing_fallback(self):
         with patch.object(RESOLVER, "_qaiu_parse", side_effect=RESOLVER.ProviderError("QAIU_PARSE_FAILED")), \
-                patch.object(RESOLVER, "_feiji_parse", return_value=official_files) as official:
-            result = RESOLVER._provider_parse("xiaofeiji", "https://share.feijipan.com/s/demo?code=abat", "", self.qaiu_key)
-        self.assertEqual(result, official_files)
-        official.assert_called_once_with("https://share.feijipan.com/s/demo?code=abat", "")
+                patch.object(RESOLVER, "_feiji_parse") as official:
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_PARSE_FAILED"):
+                RESOLVER._provider_parse("xiaofeiji", "https://share.feijipan.com/s/demo", "", self.qaiu_key)
+        official.assert_not_called()
 
     def test_xiaofeiji_metadata_without_direct_url_is_not_assignable(self):
         self.grant("alice", ["xiaofeiji"])
@@ -1028,7 +1025,7 @@ class CloudResolverTests(unittest.TestCase):
         self.assertEqual(task["downloadUrl"], "")
         self.assertEqual(task["errorCode"], "LOGIN_REQUIRED_FOR_DOWNLOAD")
 
-    def test_xiaofeiji_download_task_refreshes_direct_url_through_proxy(self):
+    def test_xiaofeiji_download_task_refreshes_direct_url_without_proxy(self):
         self.grant("alice", ["xiaofeiji"])
         store = RESOLVER._load(APP)
         store["sources"].append({
@@ -1054,7 +1051,8 @@ class CloudResolverTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(task["status"], "queued")
         self.assertFalse(task["browserOnly"])
-        self.assertIn("/api/cloud-resolver/download-file", task["downloadUrl"])
+        self.assertEqual(task["downloadUrl"], "https://cdn.feijipan.com/demo.exe")
+        self.assertEqual(task["upstreamUrl"], "https://cdn.feijipan.com/demo.exe")
         self.assertEqual(task["provider"], "xiaofeiji")
 
     def test_access_code_is_reused_when_refreshing_xiaofeiji_url(self):
@@ -1101,7 +1099,7 @@ class CloudResolverTests(unittest.TestCase):
             with self.assertRaisesRegex(RESOLVER.ProviderError, "ACCESS_CODE_INVALID"):
                 RESOLVER._weiyun_request(None, [], "WeiyunShareView", 12002, {}, "")
 
-    def test_weiyun_aggregate_parse_retry_and_download_proxy(self):
+    def test_weiyun_aggregate_parse_retry_and_download_without_proxy(self):
         self.grant("alice", ["weiyun"])
         file = {"id": "weiyun-file", "name": "安装.zip", "path": "/安装.zip", "size": 10,
                 "type": "file", "downloadUrl": "https://download.example/install.zip", "resolverType": "qaiu"}
@@ -1124,8 +1122,8 @@ class CloudResolverTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(download["status"], "queued")
         self.assertFalse(download["browserOnly"])
-        self.assertIn("/api/cloud-resolver/download-file", download["downloadUrl"])
-        self.assertEqual(download["upstreamUrl"], "")
+        self.assertEqual(download["downloadUrl"], "https://download.example/install.zip")
+        self.assertEqual(download["upstreamUrl"], "https://download.example/install.zip")
 
     def test_qaiu_key_is_encrypted_and_never_returned_to_admin_api(self):
         new_key = "replacement-unit-test-key"
@@ -1143,6 +1141,29 @@ class CloudResolverTests(unittest.TestCase):
         status, denied = self.call("alice", "/api/admin/cloud-resolver/settings", "PATCH", {"qaiuApiKey": "not-allowed"})
         self.assertEqual(status, 403)
         self.assertNotIn("not-allowed", json.dumps(denied))
+
+    def test_public_client_config_keeps_qaiu_signed_url_without_server_proxy(self):
+        user = APP.find_user_by_username("alice")
+        users = APP.read_users()
+        next(row for row in users["users"] if row["id"] == user["id"])["apiKey"] = "manifest-test-key"
+        APP.write_users(users)
+        store = RESOLVER._load(APP)
+        store["sources"].append({
+            "id": "source-qaiu-manifest", "ownerUserId": user["id"], "buttonId": "btn-qaiu-manifest",
+            "provider": "tianyi", "resolverType": "qaiu", "downloadUrl": "https://pan.vst76.cn/d/file?sig=keep%2Bme",
+            "enabled": True, "isPrimary": True, "priority": 0,
+        })
+        RESOLVER._save(APP, store)
+        cfg = APP.read_config(user["id"])
+        cfg["pages"] = {"p1": {"title": "P", "sections": [{"buttons": [{
+            "id": "btn-qaiu-manifest", "name": "QAIU", "action": "cloud_resolve_download",
+            "cloudSources": [{"id": "source-qaiu-manifest"}], "download_url": "https://old.example/old"
+        }]}]}}
+        APP.write_config(cfg, user["id"])
+        public = APP.public_toolbox_config(user["id"], "http://127.0.0.1:5099")
+        button = public["pages"]["p1"]["sections"][0]["buttons"][0]
+        self.assertEqual(button["download_url"], "https://pan.vst76.cn/d/file?sig=keep%2Bme")
+        self.assertNotIn("/api/cloud-resolver/download-file", button["download_url"])
 
     def test_qaiu_api_base_is_admin_configurable_and_rejects_plaintext_remote_hosts(self):
         local_base = "http://127.0.0.1:6430"
@@ -1183,7 +1204,203 @@ class CloudResolverTests(unittest.TestCase):
             files = RESOLVER._qaiu_parse("https://share.example/file", api_key=self.qaiu_key,
                                          provider="qaiu", api_base=local_base)
         self.assertEqual(files[0]["name"], "file.exe")
-        self.assertEqual(calls, [("/v2/linkInfo", local_base), ("/json/parser", local_base)])
+        self.assertEqual(calls, [("/json/parser", local_base)])
+
+    def test_single_file_json_metadata_preserves_returned_signed_302(self):
+        share = "https://cloud.189.cn/t/share?x=a+b&y=%23z"
+        target = "https://pan.example/x/signed?apiKeySign=opaque%2Bvalue&keep=1"
+        data = {"data": {"directLink": target, "fileInfo": {
+            "fileName": "TT多开器.exe", "size": 68542976},
+            "otherParam": {"downloadHeaders": {"User-Agent": "provider-UA", "X-API-Key": "never-export"}}}}
+        with patch.object(RESOLVER, "_qaiu_request", return_value=data) as request:
+            files = RESOLVER._qaiu_parse(share, "pw+d", self.qaiu_key, "tianyi", "https://pan.example")
+        self.assertEqual(files[0]["downloadUrl"], target)
+        self.assertEqual(files[0]["name"], "TT多开器.exe")
+        self.assertEqual(files[0]["size"], 68542976)
+        self.assertEqual(files[0]["downloadHeaders"], {"User-Agent": "provider-UA"})
+        request.assert_called_once_with("/json/parser", {"url": share, "pwd": "pw+d"}, self.qaiu_key,
+                                        True, api_base="https://pan.example")
+
+    def test_all_lanzou_domains_use_configured_json_parser(self):
+        shares = ["https://www.ilanzou.com/s/qCpyZNfbU",
+                  "https://www.lanzout.com/b00uzq6ra",
+                  "https://wwn.lanzouj.com/i87Oq4hwy82d"]
+        with patch.object(RESOLVER, "_qaiu_parse", return_value=[{"id": "file"}]) as aggregate, \
+                patch.object(RESOLVER, "_lanzou_parse") as legacy:
+            for share in shares:
+                self.assertEqual(RESOLVER._provider_for(share)[0], "lanzou")
+                self.assertEqual(RESOLVER._provider_parse("lanzou", share, "", self.qaiu_key,
+                                                       "https://resolver.example"), [{"id": "file"}])
+                aggregate.assert_called_with(share, "", self.qaiu_key, "lanzou", "https://resolver.example")
+        self.assertEqual(aggregate.call_count, 3)
+        legacy.assert_not_called()
+
+    def test_single_descendant_keeps_its_parser_url_instead_of_folder_downlink(self):
+        files = [{"id": "file-1", "name": "demo.exe", "size": 5, "directoryEntry": True,
+                  "downloadUrl": "https://pan.example/v2/redirectUrl/file?token=keep%2Bme"}]
+        with patch.object(RESOLVER, "_qaiu_request", return_value={"data": {"directLink": "123456", "fileInfo": {"fileType": "folder"}}}), \
+                patch.object(RESOLVER, "_qaiu_folder_files", return_value=files):
+            result = RESOLVER._qaiu_parse("https://cloud.189.cn/t/folder", api_key=self.qaiu_key, provider="tianyi")
+        self.assertEqual(result[0]["downloadUrl"], "https://pan.example/v2/redirectUrl/file?token=keep%2Bme")
+
+    def test_qaiu_missing_or_wrong_password_maps_to_explicit_error(self):
+        self.assertEqual(RESOLVER._qaiu_error(500, {"msg": "这个分享需要提取码。请填写提取码后再解析。"}), "ACCESS_CODE_REQUIRED")
+        self.assertEqual(RESOLVER._qaiu_error(500, {"msg": "提取码错误"}), "ACCESS_CODE_INVALID")
+
+    def test_empty_directory_metadata_does_not_block_single_file_parser(self):
+        self.assertEqual(RESOLVER._qaiu_error(500, {"msg": '解析文件列表为空: {"list":[]}'}), "QAIU_FILES_EMPTY")
+        for provider in ("tianyi", "123pan", "lanzou", "xiaofeiji", "qaiu"):
+            with self.subTest(provider=provider):
+                calls = []
+                def reply(path, *args, **kwargs):
+                    calls.append(path)
+                    if path == "/v2/linkInfo": return {"data": {}}
+                    if path == "/v2/getFileList": raise RESOLVER.ProviderError("QAIU_FILES_EMPTY")
+                    if path == "/json/parser":
+                        return {"data": {"directLink": "https://cdn.example/file?sig=a%2Bb&keep=1",
+                                         "fileInfo": {"fileName": "正确文件.exe", "size": 123}}}
+                    self.fail("Unexpected endpoint: " + path)
+                with patch.object(RESOLVER, "_qaiu_request", side_effect=reply):
+                    files = RESOLVER._qaiu_parse("https://share.example/file?a=1&b=x%2By", "pw+d", self.qaiu_key, provider)
+                self.assertEqual(files[0]["name"], "正确文件.exe")
+                self.assertEqual(files[0]["size"], 123)
+                self.assertEqual(files[0]["downloadUrl"], "https://cdn.example/file?sig=a%2Bb&keep=1")
+                self.assertEqual(calls, ["/json/parser"])
+
+    def test_single_file_empty_response_is_not_retried(self):
+        calls = []
+        def reply(path, *args, **kwargs):
+            calls.append(path)
+            if path == "/v2/linkInfo": return {"data": {}}
+            raise RESOLVER.ProviderError("QAIU_FILES_EMPTY")
+        with patch.object(RESOLVER, "_qaiu_request", side_effect=reply):
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_FILES_EMPTY") as failure:
+                RESOLVER._qaiu_parse("https://share.example/file", api_key=self.qaiu_key)
+        self.assertEqual(failure.exception.endpoint_path, "/v2/getFileList")
+        self.assertEqual(calls, ["/json/parser", "/v2/getFileList"])
+
+    def test_all_aggregate_button_types_use_parser_result_then_signed_302_without_proxy(self):
+        samples = {
+            "tianyi": "https://cloud.189.cn/t/demo123456?x=a%2Bb&keep=1",
+            "123pan": "https://www.123pan.com/s/demo123456?pwd=a%2Bb&keep=1",
+            "lanzou": "https://www.ilanzou.com/s/demo123456?x=a%2Bb&keep=1",
+            "xiaofeiji": "https://share.feijipan.com/s/demo123456?code=a%2Bb&keep=1",
+            "weiyun": "https://share.weiyun.com/demo123456?x=a%2Bb&keep=1",
+            "qaiu": "https://other.example/s/demo123456?x=a%2Bb&keep=1",
+        }
+        parser_url = "https://pan.vst76.cn/service-returned-302?apiKeySign=opaque%2Bvalue&keep=1"
+        cdn_url = "https://download.example/file?sig=untouched%2Bvalue&keep=1"
+        for provider, share_url in samples.items():
+            with self.subTest(provider=provider):
+                calls = []
+                button = {"id": "btn-" + provider, "name": provider, "action": "cloud_resolve_download",
+                          "cloudResolverLines": [{"shareUrl": share_url, "provider": provider,
+                                                  "accessCodeEncrypted": RESOLVER._protect(APP, "pw+d#&")} ]}
+                def reply(path, params, key, *args, **kwargs):
+                    calls.append(path)
+                    self.assertEqual(params, {"url": share_url, "pwd": "pw+d#&"})
+                    if path == "/v2/linkInfo": return {"data": {}}
+                    if path == "/v2/getFileList": raise RESOLVER.ProviderError("QAIU_FILES_EMPTY")
+                    if path == "/json/parser":
+                        return {"data": {"directLink": parser_url,
+                                         "fileInfo": {"fileName": provider + " 正确文件.exe", "size": 123}}}
+                    self.fail("Unexpected endpoint: " + path)
+                redirected = urllib.error.HTTPError(parser_url, 302, "Found", {"Location": cdn_url}, io.BytesIO())
+                with patch.object(RESOLVER, "_find_config_button", return_value=button), \
+                        patch.object(RESOLVER, "_qaiu_request", side_effect=reply), \
+                        patch.object(RESOLVER, "_qaiu_urlopen", side_effect=redirected) as opened:
+                    status, payload = self.call("admin", "/api/cloud-resolver/button-download", "POST", {"buttonId": button["id"]})
+                self.assertEqual(status, 200)
+                self.assertEqual(len(payload["files"]), 1)
+                file = payload["files"][0]
+                self.assertEqual(file["url"], parser_url)
+                self.assertEqual(file["name"], provider + " 正确文件.exe")
+                self.assertEqual(file["size"], 123)
+                self.assertEqual(calls, ["/json/parser"])
+                self.assertEqual(opened.call_count, 0)
+                self.assertNotIn("X-API-Key", file["headers"])
+                self.assertNotIn("download-file", file["url"])
+                self.assertFalse(file.get("browserOnly"))
+
+    def test_link_info_auth_or_quota_failure_stops_before_other_endpoints(self):
+        for code in ("QAIU_API_KEY_INVALID", "QAIU_QUOTA_EXHAUSTED", "ACCESS_CODE_INVALID"):
+            with self.subTest(code=code):
+                with patch.object(RESOLVER, "_qaiu_request", side_effect=RESOLVER.ProviderError(code)) as request:
+                    with self.assertRaisesRegex(RESOLVER.ProviderError, code) as failure:
+                        RESOLVER._qaiu_parse("https://share.example/file", api_key=self.qaiu_key)
+                self.assertEqual(failure.exception.endpoint_path, "/json/parser")
+                self.assertEqual([call.args[0] for call in request.call_args_list], ["/json/parser"])
+
+    def test_busy_auth_password_and_quota_errors_do_not_trigger_parser_fallback(self):
+        for code in ("QAIU_UPSTREAM_BUSY", "QAIU_API_KEY_INVALID", "QAIU_QUOTA_EXHAUSTED", "ACCESS_CODE_INVALID"):
+            with self.subTest(code=code):
+                calls = []
+                def reply(path, *args, **kwargs):
+                    calls.append(path)
+                    if path == "/v2/linkInfo": return {"data": {}}
+                    raise RESOLVER.ProviderError(code)
+                with patch.object(RESOLVER, "_qaiu_request", side_effect=reply):
+                    with self.assertRaisesRegex(RESOLVER.ProviderError, code):
+                        RESOLVER._qaiu_parse("https://share.example/file", api_key=self.qaiu_key)
+                self.assertEqual(calls, ["/json/parser"])
+
+    def test_feiji_busy_error_is_explicit_and_does_not_switch_to_official_parser(self):
+        self.assertEqual(RESOLVER._qaiu_error(500, {
+            "msg": '小飞机网盘-fj: 解析异常: 转存文件失败: {"msg":"业务高峰期，请稍后尝试","code":-1}'
+        }), "QAIU_UPSTREAM_BUSY")
+        with patch.object(RESOLVER, "_qaiu_parse", side_effect=RESOLVER.ProviderError("QAIU_UPSTREAM_BUSY")), \
+                patch.object(RESOLVER, "_feiji_parse") as official:
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_UPSTREAM_BUSY"):
+                RESOLVER._provider_parse("xiaofeiji", "https://share.feijipan.com/s/demo", api_key=self.qaiu_key)
+        official.assert_not_called()
+
+    def test_button_failure_identifies_button_provider_and_endpoint_without_secrets(self):
+        button = {"id": "button-feiji", "name": "feiji", "action": "cloud_resolve_download",
+                  "cloudResolverLines": [{"shareUrl": "https://share.feijipan.com/s/demo",
+                                          "provider": "qaiu", "accessCodeEncrypted": RESOLVER._protect(APP, "private-code")} ]}
+        failure = RESOLVER.ProviderError("QAIU_UPSTREAM_BUSY")
+        failure.endpoint_path = "/json/parser"
+        with patch.object(RESOLVER, "_find_config_button", return_value=button), \
+                patch.object(RESOLVER, "_provider_parse_configured", side_effect=failure):
+            status, payload = self.call("admin", "/api/cloud-resolver/button-download", "POST", {"buttonId": button["id"]})
+        self.assertEqual(status, 502)
+        self.assertEqual(payload["buttonId"], button["id"])
+        self.assertIn("feiji：", payload["error"])
+        self.assertIn("业务繁忙", payload["error"])
+        self.assertEqual(payload["failures"], [{"provider": "qaiu", "code": "QAIU_UPSTREAM_BUSY", "endpoint": "/json/parser"}])
+        for secret in (self.qaiu_key, "private-code", "apiKeySign"):
+            self.assertNotIn(secret, json.dumps(payload))
+
+    def test_302_auth_stays_on_configured_origin_and_preserves_target_signature(self):
+        target = "https://cdn.example/file?sig=keep%2Bthis&part=1"
+        redirected = urllib.error.HTTPError("https://pan.example/x/code", 302, "Found",
+                                           {"Location": target}, io.BytesIO(b""))
+        with patch.object(RESOLVER, "_qaiu_urlopen", side_effect=redirected) as opened:
+            result = RESOLVER._qaiu_resolve_download_redirect("https://pan.example/x/code", self.qaiu_key, "https://pan.example")
+        self.assertEqual(result, target)
+        self.assertEqual(opened.call_count, 1)
+        self.assertEqual(opened.call_args.args[0].get_header("X-api-key"), self.qaiu_key)
+        self.assertEqual(opened.call_args.args[0].full_url, "https://pan.example/x/code")
+        self.assertFalse(opened.call_args.kwargs["follow_redirects"])
+        with patch.object(RESOLVER, "_qaiu_urlopen") as opened:
+            self.assertEqual(RESOLVER._qaiu_resolve_download_redirect(target, self.qaiu_key, "https://pan.example"), target)
+            opened.assert_not_called()
+
+    def test_302_resolution_rejects_html_and_redirect_loops(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.status = 200
+        response.headers = {"Content-Type": "text/html; charset=utf-8"}
+        with patch.object(RESOLVER, "_qaiu_urlopen", return_value=response):
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_HTML_RESPONSE"):
+                RESOLVER._qaiu_resolve_download_redirect("https://pan.example/p189/old", self.qaiu_key, "https://pan.example")
+        response.read.assert_not_called()
+        response.status = 302
+        response.headers = {"Location": "/x/loop"}
+        with patch.object(RESOLVER, "_qaiu_urlopen", return_value=response) as opened:
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_REDIRECT_LOOP"):
+                RESOLVER._qaiu_resolve_download_redirect("https://pan.example/x/loop", self.qaiu_key, "https://pan.example")
+        self.assertEqual(opened.call_count, 1)
 
     def test_unlimited_global_daily_default_is_inherited_by_new_plans(self):
         status, settings = self.call("admin", "/api/admin/cloud-resolver/settings", "PATCH", {
@@ -1209,10 +1426,12 @@ class CloudResolverTests(unittest.TestCase):
         request = urlopen.call_args.args[0]
         self.assertEqual(request.full_url, "https://pan.vst76.cn/v2/linkInfo?url=https%3A%2F%2Fshare.example%2Fx")
         self.assertEqual(request.get_header("X-api-key"), self.qaiu_key)
-        with patch.object(RESOLVER.urllib.request, "urlopen", return_value=response) as local_urlopen:
+        opener = MagicMock()
+        opener.open.return_value = response
+        with patch.object(RESOLVER.urllib.request, "build_opener", return_value=opener):
             RESOLVER._qaiu_request("/json/parser", {}, self.qaiu_key,
                                    api_base="http://127.0.0.1:6430")
-        self.assertEqual(local_urlopen.call_args.args[0].full_url, "http://127.0.0.1:6430/json/parser")
+        self.assertEqual(opener.open.call_args.args[0].full_url, "http://127.0.0.1:6430/json/parser")
         response.read.return_value = b"not-json"
         with patch.object(RESOLVER, "_qaiu_urlopen", return_value=response):
             with self.assertRaisesRegex(RESOLVER.ProviderError, "PROVIDER_BAD_RESPONSE"):
@@ -1252,14 +1471,14 @@ class CloudResolverTests(unittest.TestCase):
         replies = {
             "https://share.example/root": {"data": [{
                 "fileName": "安装包", "fileId": "dir-1", "fileType": "folder",
-                "parserUrl": "https://share.example/folder-1",
+                "parserUrl": "https://pan.vst76.cn/v2/getFileList/folder-1?token=keep%2Bthis&sig=x%2Fy",
             }]},
-            "https://share.example/folder-1": {"data": [{
+            "https://pan.vst76.cn/v2/getFileList/folder-1?token=keep%2Bthis&sig=x%2Fy": {"data": [{
                 "fileName": "setup.exe", "fileId": "file-1", "fileType": "exe",
                 "size": "1234", "parserUrl": "https://pan.vst76.cn/v2/redirectUrl/x/file-1",
             }]},
         }
-        with patch.object(RESOLVER, "_qaiu_request", side_effect=lambda path, params=None, api_key="", require_api_key=True: replies[params["url"]]) as request:
+        with patch.object(RESOLVER, "_qaiu_request", side_effect=lambda path, params=None, api_key="", require_api_key=True: replies[params["url"] if path == "/v2/getFileList" else path]) as request:
             files = RESOLVER._qaiu_folder_files("https://share.example/root", "", self.qaiu_key,
                                                  "其他网盘", {"Referer": "https://share.example/"})
         self.assertEqual(len(files), 1)
@@ -1273,19 +1492,61 @@ class CloudResolverTests(unittest.TestCase):
         replies = {
             "https://share.example/root": {"data": [{
                 "fileName": "目录", "fileId": "dir-1", "type": "folder",
-                "parserUrl": "https://share.example/folder-1",
+                "parserUrl": "https://pan.vst76.cn/v2/getFileList/folder-1?token=keep%2Bthis&sig=x%2Fy",
             }]},
-            "https://share.example/folder-1": {"data": [{
+            "https://pan.vst76.cn/v2/getFileList/folder-1?token=keep%2Bthis&sig=x%2Fy": {"data": [{
                 "fileName": "setup.exe", "fileId": "file-1", "type": "file",
                 "size": 1234, "parserUrl": "https://pan.vst76.cn/v2/redirectUrl/x/file-1",
             }]},
         }
-        with patch.object(RESOLVER, "_qaiu_request", side_effect=lambda path, params=None, api_key="", require_api_key=True: replies[params["url"]]) as request:
+        with patch.object(RESOLVER, "_qaiu_request", side_effect=lambda path, params=None, api_key="", require_api_key=True: replies[params["url"] if path == "/v2/getFileList" else path]) as request:
             files = RESOLVER._qaiu_folder_files("https://share.example/root", "", self.qaiu_key,
                                                  "其他网盘", {})
         self.assertEqual([item["path"] for item in files], ["/目录/setup.exe"])
         self.assertEqual(files[0]["downloadUrl"], "https://pan.vst76.cn/v2/redirectUrl/x/file-1")
         self.assertEqual(request.call_count, 2)
+
+    def test_directory_follows_signed_child_url_verbatim_and_paginates(self):
+        child = "https://pan.vst76.cn/v2/list/opaque%2Ffolder?apiKeySign=a%2Bb&keep=%23z"
+        calls = []
+        def reply(path, params, key, *args, **kwargs):
+            calls.append((path, dict(params), key))
+            if path == "/v2/getFileList":
+                self.assertEqual(params, {"url": "https://share.example/root?a=1&b=%2B", "pwd": "p+&#"})
+                return {"data": [{"fileId": "dir", "fileType": "folder", "fileName": "目录", "parserUrl": child}]}
+            self.assertEqual(path, child)
+            self.assertEqual(params, {} if len(calls) == 2 else {"pg": 2})
+            page = params.get("pg", 1)
+            return {"data": {"fileList": [{"fileId": "file" + str(page), "fileName": "setup" + str(page) + ".zip",
+                "size": 5, "fileType": "zip", "parserUrl": "https://cdn.example/signed?sig=%2B" + str(page),
+                "extParameters": {"downloadHeaders": {"Referer": "https://share.example/", "X-API-Key": "secret"}}}],
+                "hasMore": page == 1, "page": page, "pageSize": 1}}
+        with patch.object(RESOLVER, "_qaiu_request", side_effect=reply):
+            files = RESOLVER._qaiu_folder_files("https://share.example/root?a=1&b=%2B", "p+&#", self.qaiu_key, "测试", {})
+        self.assertEqual([f["path"] for f in files], ["/目录/setup1.zip", "/目录/setup2.zip"])
+        self.assertTrue(all(f["downloadHeaders"] == {"Referer": "https://share.example/"} for f in files))
+        self.assertEqual(len(calls), 3)
+
+    def test_directory_external_child_is_blocked_before_sending_key(self):
+        reply = {"data": [{"fileName": "目录", "fileType": "folder", "parserUrl": "https://other.example/private"}]}
+        with patch.object(RESOLVER, "_qaiu_request", return_value=reply) as request:
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_REDIRECT_BLOCKED"):
+                RESOLVER._qaiu_folder_files("https://share.example/root", "", self.qaiu_key, "测试", {})
+        self.assertEqual(request.call_count, 1)
+
+    def test_qaiu_raw_documented_models_and_error_envelope(self):
+        class Response(io.BytesIO):
+            status = 200
+            headers = {"Content-Type": "application/json"}
+            def getcode(self): return self.status
+        for body in ([{"fileName": "demo"}], {"directLink": "https://cdn.example/file", "fileInfo": {}},
+                     {"fileList": [], "hasMore": False}):
+            with self.subTest(body=body), patch.object(RESOLVER, "_qaiu_urlopen", return_value=Response(json.dumps(body).encode())):
+                result = RESOLVER._qaiu_request("/json/parser", {}, self.qaiu_key)
+            self.assertEqual(result["data"], body)
+        with patch.object(RESOLVER, "_qaiu_urlopen", return_value=Response(b'{"code":500,"success":false,"directLink":"https://cdn.example/wrong"}')):
+            with self.assertRaisesRegex(RESOLVER.ProviderError, "QAIU_PARSE_FAILED"):
+                RESOLVER._qaiu_request("/json/parser", {}, self.qaiu_key)
 
     def test_qaiu_download_refresh_does_not_reuse_persisted_parser_url(self):
         source = {

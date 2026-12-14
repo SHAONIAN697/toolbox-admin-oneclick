@@ -23,7 +23,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, urljoin
 
-LANZOU_HOSTS = {"lanzou.com", "lanzout.com", "lanzoui.com", "lanzoux.com", "lanzous.com", "lanzoum.com"}
+LANZOU_HOSTS = {"lanzou.com", "lanzout.com", "lanzoui.com", "lanzoux.com", "lanzous.com", "lanzoum.com", "lanzouj.com", "ilanzou.com"}
 
 
 FEATURE = "cloud_resolver"
@@ -229,6 +229,17 @@ def _qaiu_error(status=0, payload=None):
         return "QAIU_API_KEY_INVALID"
     if status == 403 or code == 403:
         return "QAIU_QUOTA_EXHAUSTED"
+    message = str(payload.get("msg") or payload.get("message") or "")
+    if re.search(r"(?:缺少|无效|失效|错误).*?API[ _-]?Key|API[ _-]?Key.*?(?:缺少|无效|失效|错误)", message, re.I):
+        return "QAIU_API_KEY_INVALID"
+    if re.search(r"p189-is-folder|文件夹不支持|这是文件夹", message, re.I):
+        return "QAIU_IS_FOLDER"
+    if re.search(r"提取码|访问码|密码", message):
+        return "ACCESS_CODE_REQUIRED" if re.search(r"需要|缺少|填写|请输入", message) else "ACCESS_CODE_INVALID"
+    if re.search(r"业务高峰|服务繁忙|系统繁忙|稍后(?:再)?(?:尝试|重试)", message):
+        return "QAIU_UPSTREAM_BUSY"
+    if "解析文件列表为空" in message:
+        return "QAIU_FILES_EMPTY"
     if status >= 500 or code >= 500:
         return "QAIU_PARSE_FAILED"
     if status >= 400 or code == 400:
@@ -281,11 +292,104 @@ class _QaiuIPv4PreferredHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_QaiuIPv4PreferredHTTPSConnection, request, context=self._context)
 
 
-def _qaiu_urlopen(request, timeout):
-    if urllib.parse.urlsplit(request.full_url).scheme.casefold() != "https":
-        return urllib.request.urlopen(request, timeout=timeout)
-    opener = urllib.request.build_opener(_QaiuIPv4PreferredHTTPSHandler())
+def _qaiu_urlopen(request, timeout, follow_redirects=True):
+    scheme = urllib.parse.urlsplit(request.full_url).scheme.casefold()
+    class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+        handler_order = 100
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not follow_redirects:
+                return None
+            old = urllib.parse.urlsplit(req.full_url)
+            new = urllib.parse.urlsplit(newurl)
+            old_origin = (old.scheme.casefold(), (old.hostname or "").casefold(), old.port or (443 if old.scheme.casefold() == "https" else 80))
+            new_origin = (new.scheme.casefold(), (new.hostname or "").casefold(), new.port or (443 if new.scheme.casefold() == "https" else 80))
+            if old_origin != new_origin:
+                raise ProviderError("QAIU_REDIRECT_BLOCKED")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    handlers = [_SameOriginRedirect()]
+    if scheme == "https":
+        handlers.append(_QaiuIPv4PreferredHTTPSHandler())
+    else:
+        handlers.append(urllib.request.HTTPHandler())
+    opener = urllib.request.build_opener(*handlers)
     return opener.open(request, timeout=timeout)
+
+
+def _qaiu_origin(value):
+    parts = urllib.parse.urlsplit(value)
+    return (parts.scheme.lower(), (parts.hostname or "").lower(),
+            parts.port or (443 if parts.scheme.lower() == "https" else 80))
+
+
+def _qaiu_endpoint_url(value, api_base=None):
+    """Only the configured origin may receive resolver credentials."""
+    base = _normalize_qaiu_api_base(api_base or QAIU_API_BASE)
+    endpoint = str(value or "")
+    if not urllib.parse.urlsplit(endpoint).scheme:
+        endpoint = base + "/" + endpoint.lstrip("/")
+    parts = urllib.parse.urlsplit(endpoint)
+    if (parts.username or parts.password or parts.fragment or any(c.isspace() for c in endpoint)
+            or _qaiu_origin(endpoint) != _qaiu_origin(base)):
+        raise ProviderError("QAIU_REDIRECT_BLOCKED")
+    return endpoint
+
+
+def _qaiu_resolve_download_redirect(url, api_key, api_base=None, download_headers=None):
+    """Resolve authenticated 302 headers only; never fetch external file bytes."""
+    base = _normalize_qaiu_api_base(api_base or QAIU_API_BASE)
+
+    configured_origin = _qaiu_origin(base)
+    if _qaiu_origin(url) != configured_origin:
+        return url
+    if not api_key:
+        raise ProviderError("QAIU_API_KEY_REQUIRED")
+    current, visited = _qaiu_endpoint_url(url, base), set()
+    for _ in range(5):
+        if current in visited:
+            raise ProviderError("QAIU_REDIRECT_LOOP")
+        visited.add(current)
+        headers = {name: value for name, value in (download_headers or {}).items()
+                   if name.lower() in ("user-agent", "referer", "accept")}
+        headers.update({"X-API-Key": api_key})
+        request = urllib.request.Request(current, headers=headers)
+        started = time.monotonic()
+        _diag("download_redirect_started", {"url": current, "credentialPresent": True}, redact_values=[api_key])
+        try:
+            response = _qaiu_urlopen(request, timeout=HTTP_TIMEOUT, follow_redirects=False)
+        except urllib.error.HTTPError as exc:
+            response = exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise ProviderError("PROVIDER_UNAVAILABLE") from exc
+        with response:
+            status = getattr(response, "status", None) or response.getcode()
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            _diag("download_redirect_received", {"url": current, "httpStatus": status,
+                  "contentType": content_type, "elapsedMs": round((time.monotonic() - started) * 1000)})
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location")
+                target = urljoin(current, location) if location else ""
+                if not target or not _qaiu_safe_https_url(target):
+                    raise ProviderError("QAIU_BAD_DOWNLOAD_URL")
+                if _qaiu_origin(target) != configured_origin:
+                    if api_key in urllib.parse.unquote(target):
+                        raise ProviderError("QAIU_REDIRECT_BLOCKED")
+                    return target
+                current = _qaiu_endpoint_url(target, base)
+                continue
+            if "html" in content_type:
+                raise ProviderError("QAIU_HTML_RESPONSE")
+            if "json" in content_type:
+                try:
+                    payload = json.loads(response.read(65537).decode("utf-8-sig"))
+                except (ValueError, UnicodeError):
+                    payload = {}
+                raise ProviderError(_qaiu_error(status, payload))
+            if status >= 400:
+                raise ProviderError(_qaiu_error(status))
+            raise ProviderError("QAIU_EXPECTED_REDIRECT")
+    raise ProviderError("QAIU_REDIRECT_LOOP")
 
 
 def _qaiu_request(path, params=None, api_key="", require_api_key=True, api_base=None):
@@ -298,11 +402,11 @@ def _qaiu_request(path, params=None, api_key="", require_api_key=True, api_base=
     except ValueError as exc:
         _diag("upstream_request_skipped", {"endpointPath": str(path or ""), "reason": "QAIU_API_BASE_INVALID", "error": str(exc)})
         raise ProviderError("QAIU_API_BASE_INVALID") from exc
-    endpoint = base + "/" + str(path or "").lstrip("/")
+    endpoint = _qaiu_endpoint_url(path, base)
     headers = {"Accept": "application/json", "User-Agent": "ToolboxCloudResolver/1.0"}
     if api_key:
         headers["X-API-Key"] = str(api_key).strip()
-    request = urllib.request.Request(endpoint + (("?" + query) if query else ""), headers=headers)
+    request = urllib.request.Request(endpoint + ((("&" if "?" in endpoint else "?") + query) if query else ""), headers=headers)
     started = time.monotonic()
     safe_params = dict(params or {})
     if safe_params.get("pwd"):
@@ -362,6 +466,13 @@ def _qaiu_request(path, params=None, api_key="", require_api_key=True, api_base=
             "error": str(exc), "mappedError": "PROVIDER_BAD_RESPONSE",
         }, redact_values=request_secrets)
         raise ProviderError("PROVIDER_BAD_RESPONSE") from exc
+    if isinstance(payload, list):
+        payload = {"data": payload}
+    if (isinstance(payload, dict) and "data" not in payload and "code" not in payload
+            and "success" not in payload and any(
+            name in payload for name in ("directLink", "fileList", "shareLinkInfo"))):
+        # OpenAPI describes the core model; deployed versions also wrap it in JsonResult.
+        payload = {"data": payload}
     if not isinstance(payload, dict):
         _diag("upstream_response_received", {
             "endpoint": endpoint, "httpStatus": status, "elapsedMs": round((time.monotonic() - started) * 1000),
@@ -409,7 +520,7 @@ def _qaiu_download_headers(other_param, kind=""):
         for name, value in other_param.items():
             if str(name).lower() == "ua":
                 add("User-Agent", value)
-            elif str(name).lower() == "headers" and isinstance(value, dict):
+            elif str(name).lower() in ("headers", "downloadheaders") and isinstance(value, dict):
                 for header, header_value in value.items():
                     add(header, header_value)
             else:
@@ -1452,64 +1563,91 @@ def _qaiu_list_rows(payload):
 
 
 def _qaiu_request_at_base(path, params, api_key, api_base, require_api_key=True):
-    if api_base is None:
-        return _qaiu_request(path, params, api_key, require_api_key)
-    return _qaiu_request(path, params, api_key, require_api_key, api_base=api_base)
+    try:
+        if api_base is None:
+            return _qaiu_request(path, params, api_key, require_api_key)
+        return _qaiu_request(path, params, api_key, require_api_key, api_base=api_base)
+    except ProviderError as exc:
+        exc.endpoint_path = urllib.parse.urlsplit(path).path
+        raise
 
 
 def _qaiu_folder_files(url, access_code, api_key, provider_name, headers, api_base=None):
-    files, visited = [], set()
+    files, visited, identities = [], set(), set()
 
-    def visit(folder_url, folder_path="", depth=0):
-        if depth > 12 or len(files) >= 1000:
+    def visit(folder_url, folder_path="", depth=0, returned=False):
+        if depth > 12:
             raise ProviderError("PROVIDER_RESPONSE_TOO_LARGE")
         marker = str(folder_url or "")
         if marker in visited:
-            _diag("folder_visit_skipped", {"reason": "duplicate", "depth": depth, "folderPath": folder_path})
-            return
+            raise ProviderError("QAIU_REDIRECT_LOOP")
         visited.add(marker)
-        _diag("folder_list_started", {"depth": depth, "folderPath": folder_path, "folderUrl": marker})
-        payload = _qaiu_request_at_base("/v2/getFileList", {"url": marker, "pwd": access_code}, api_key, api_base)
-        rows = _qaiu_list_rows(payload)
-        _diag("folder_list_received", {"depth": depth, "folderPath": folder_path, "entryCount": len(rows)})
-        for item in rows:
-            if not isinstance(item, dict):
-                continue
-            name = html.unescape(str(item.get("fileName") or item.get("name") or "未命名文件").strip())[:240]
-            path = (folder_path.rstrip("/") + "/" + name) if folder_path else "/" + name
-            # QAIU uses parserUrl for directory traversal, but file rows may
-            # also expose a real hotlink as directLink/downloadUrl. A parser
-            # endpoint can return JSON or a guarded 403 when used as a file URL.
-            direct_url = str(item.get("directLink") or item.get("downloadUrl") or "").strip()
-            parser_url = str(item.get("parserUrl") or "").strip()
-            # The documented QAIU response uses `fileType` (`folder` for
-            # directories). A few deployments expose the same value as
-            # `type`, so accept that as a compatibility fallback.
-            kind = str(item.get("fileType") or item.get("type") or "").strip().lower()
-            if kind == "folder":
-                folder_target = parser_url or direct_url
-                if folder_target:
-                    if not _qaiu_safe_https_url(folder_target):
-                        raise ProviderError("QAIU_BAD_DOWNLOAD_URL")
-                    visit(folder_target, path, depth + 1)
-                continue
-            file_target = direct_url or parser_url
-            if not file_target:
-                continue
-            if not _qaiu_safe_https_url(file_target):
-                raise ProviderError("QAIU_BAD_DOWNLOAD_URL")
-            try:
-                size = max(0, int(item.get("size") or 0))
-            except (TypeError, ValueError):
-                size = 0
-            file_id = str(item.get("fileId") or item.get("id") or "")[:160]
-            if not file_id:
-                file_id = hashlib.sha256((path + "|" + file_target).encode("utf-8")).hexdigest()[:24]
-            files.append({"id": file_id, "name": name, "path": path, "size": size, "type": "file",
-                          "downloadUrl": file_target, "backupUrl": "", "browserUrl": url,
-                          "providerName": provider_name, "resolverType": "qaiu", "downloadHeaders": dict(headers)})
-            if len(files) >= 1000:
+        endpoint = _qaiu_endpoint_url(marker, api_base) if returned else "/v2/getFileList"
+        params = {} if returned else {"url": marker, "pwd": access_code}
+        for page in range(1, 102):
+            if page > 100:
                 raise ProviderError("PROVIDER_RESPONSE_TOO_LARGE")
+            _diag("folder_list_started", {"depth": depth, "folderPath": folder_path, "page": page})
+            payload = _qaiu_request_at_base(endpoint, params, api_key, api_base)
+            rows = _qaiu_list_rows(payload)
+            data = payload.get("data")
+            meta = data if isinstance(data, dict) else payload
+            added = 0
+            for item in rows:
+                if not isinstance(item, dict):
+                    raise ProviderError("PROVIDER_BAD_RESPONSE")
+                name = html.unescape(str(item.get("fileName") or item.get("name") or "未命名文件").strip())[:240]
+                path = folder_path.rstrip("/") + "/" + name
+                kind = str(item.get("fileType") or item.get("type") or "").strip().lower()
+                file_id = str(item.get("fileId") or item.get("id") or "")[:160]
+                identity = (folder_path, file_id or name, kind)
+                if identity in identities:
+                    continue
+                identities.add(identity)
+                added += 1
+                parser_url = str(item.get("parserUrl") or "").strip()
+                if kind == "folder":
+                    if not parser_url:
+                        raise ProviderError("PROVIDER_BAD_RESPONSE")
+                    visit(parser_url, path, depth + 1, returned=True)
+                    continue
+                target = parser_url or str(item.get("directLink") or item.get("downloadUrl") or "").strip()
+                if not target or not _qaiu_safe_https_url(target):
+                    raise ProviderError("QAIU_BAD_DOWNLOAD_URL")
+                try:
+                    size = max(0, int(item.get("size") or 0))
+                except (TypeError, ValueError):
+                    size = 0
+                if not file_id:
+                    file_id = hashlib.sha256((url + "|" + path).encode("utf-8")).hexdigest()[:24]
+                file_headers = dict(headers)
+                file_headers.update(_qaiu_download_headers(item.get("extParameters"), item.get("panType")))
+                file_headers.update(_qaiu_download_headers(item))
+                files.append({"id": file_id, "name": name, "path": path, "size": size, "type": "file",
+                              "downloadUrl": target, "backupUrl": "", "browserUrl": url,
+                              "directoryEntry": True, "providerName": provider_name,
+                              "resolverType": "qaiu", "downloadHeaders": file_headers})
+                if len(files) > 1000:
+                    raise ProviderError("PROVIDER_RESPONSE_TOO_LARGE")
+            _diag("folder_list_received", {"depth": depth, "folderPath": folder_path,
+                  "page": page, "entryCount": len(rows), "added": added})
+            has_more = meta.get("hasMore")
+            # Older list implementations omit hasMore; the deployed frontend uses
+            # pg for these providers and treats a full page as a continuation.
+            if has_more is None:
+                pan = str(next((r.get("panType") for r in rows if r.get("panType")), "")).lower()
+                page_size = meta.get("pageSize") or 50
+                has_more = pan in ("lz", "lanzou", "fj", "iz") and len(rows) >= int(page_size)
+            if not has_more:
+                break
+            if not added:
+                raise ProviderError("PROVIDER_BAD_RESPONSE")
+            if returned:
+                parts = urllib.parse.urlsplit(endpoint)
+                # Preserve the original signed query verbatim; only replace pg.
+                query = re.sub(r"(?:^|&)pg=[^&]*", "", parts.query).lstrip("&")
+                endpoint = urllib.parse.urlunsplit(parts._replace(query=query))
+            params = dict(params, pg=page + 1)
 
     visit(url)
     return files
@@ -1518,103 +1656,65 @@ def _qaiu_folder_files(url, access_code, api_key, provider_name, headers, api_ba
 def _qaiu_parse(url, access_code="", api_key="", provider="", api_base=None):
     if not str(api_key or "").strip():
         raise ProviderError("QAIU_API_KEY_REQUIRED")
-    # Feijipan commonly carries its extraction code in ?code=... instead of
-    # the separate password field. Pass it to the aggregate service as pwd.
     if provider == "xiaofeiji" and not str(access_code or "").strip():
         access_code = urllib.parse.parse_qs(urlparse(str(url)).query).get("code", [""])[0].strip()
-    _diag("aggregate_parse_started", {
-        "provider": provider, "shareUrl": url, "accessCodePresent": bool(access_code),
-        "credentialPresent": bool(api_key), "apiBase": api_base or QAIU_API_BASE,
-    }, redact_values=[access_code, api_key])
-    details = {}
-    # 123pan file-list responses already contain parser URLs; skip optional linkInfo.
-    if provider != "123pan":
-        try:
-            details = _qaiu_request_at_base("/v2/linkInfo", {"url": url, "pwd": access_code}, "", api_base,
-                                            require_api_key=False)
-        except ProviderError as exc:
-            _diag("link_info_hint_failed", {"errorCode": str(exc), "continuing": True}, redact_values=[access_code, api_key])
-            details = {}
-    provider_name, provider_type, other_param = _qaiu_link_details(details)
-    provider_name = provider_name or PROVIDERS.get(provider, {}).get("label") or "其他网盘"
-    download_headers = _qaiu_download_headers(other_param, provider_type)
-
-    # 123pan single-file shares expose the real hotlink through /json/parser.
-    # The file-list endpoint may instead return parserUrl, which is an
-    # aggregate redirect marker and is not a downloadable file URL.
-    if provider == "123pan":
-        try:
-            payload = _qaiu_request_at_base("/json/parser", {"url": url, "pwd": access_code}, api_key, api_base)
-            data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-            direct = str(data.get("directLink") or data.get("downloadUrl") or "").strip()
-            info = data.get("fileInfo") if isinstance(data.get("fileInfo"), dict) else {}
-            if direct and _qaiu_safe_https_url(direct):
-                name = html.unescape(str(info.get("fileName") or "未命名文件").strip())[:240]
-                try:
-                    size = max(0, int(info.get("size") or 0))
-                except (TypeError, ValueError):
-                    size = 0
-                file_id = str(data.get("shareKey") or info.get("fileId") or hashlib.sha256(url.encode("utf-8")).hexdigest()[:24])[:160]
-                return [{"id": file_id, "name": name, "path": "/" + name, "size": size, "type": "file",
-                         "downloadUrl": direct, "backupUrl": "", "browserUrl": url,
-                         "providerName": provider_name, "resolverType": "qaiu", "downloadHeaders": download_headers}]
-        except ProviderError as exc:
-            _diag("single_file_fast_path_failed", {"provider": provider, "errorCode": str(exc), "continuing": True}, redact_values=[access_code, api_key])
+    _diag("aggregate_parse_started", {"provider": provider, "shareUrl": url,
+          "accessCodePresent": bool(access_code), "credentialPresent": bool(api_key),
+          "apiBase": api_base or QAIU_API_BASE}, redact_values=[access_code, api_key])
+    provider_name = PROVIDERS.get(provider, {}).get("label") or "其他网盘"
+    parse_error = None
     try:
-        if api_base is None:
-            files = _qaiu_folder_files(url, access_code, api_key, provider_name, download_headers)
-        else:
-            files = _qaiu_folder_files(url, access_code, api_key, provider_name, download_headers, api_base)
+        payload = _qaiu_request_at_base("/json/parser", {"url": url, "pwd": access_code}, api_key, api_base)
+        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     except ProviderError as exc:
-        if str(exc) in ("QAIU_API_KEY_REQUIRED", "QAIU_API_KEY_INVALID", "QAIU_QUOTA_EXHAUSTED"):
-            _diag("folder_parse_failed", {"errorCode": str(exc), "provider": provider}, redact_values=[access_code, api_key])
+        # Only a directory indication or empty single-file list can justify
+        # a different, quota-free directory request. Auth/quota/busy stop here.
+        if str(exc) not in ("QAIU_IS_FOLDER", "QAIU_FILES_EMPTY"):
             raise
-        _diag("folder_parse_unavailable", {"errorCode": str(exc), "continuingToSingleFileParser": True}, redact_values=[access_code, api_key])
-        files = []
-    if files:
-        _diag("aggregate_parse_result", {"provider": provider, "resultType": "folder_list", "fileCount": len(files),
-                                          "files": [{"id": row.get("id"), "name": row.get("name"), "size": row.get("size"), "type": row.get("type")} for row in files]})
+        parse_error, data = exc, {}
+    info = data.get("fileInfo") if isinstance(data.get("fileInfo"), dict) else {}
+    target = str(data.get("directLink") or data.get("downloadUrl") or "").strip()
+    kind = str(info.get("fileType") or info.get("type") or "").lower()
+    download_headers = _qaiu_download_headers(data.get("otherParam"), info.get("panType"))
+    download_headers.update(_qaiu_download_headers(info.get("extParameters"), info.get("panType")))
+    download_headers.update(_qaiu_download_headers(data))
+    # Some deployments expose the required provider UA only in linkInfo.
+    # Fetch metadata with the configured credential, never forward that key
+    # to the downloader or to the provider CDN.
+    # A successful JSON parser response already contains the signed 302 URL.
+    # Do not spend another metadata request (and do not let a linkInfo
+    # authentication failure turn a usable file into a parse failure).  Keep
+    # linkInfo as a directory/metadata fallback where no direct target exists.
+    if (provider == "xiaofeiji" or info.get("panType") == "fj") and "User-Agent" not in download_headers and not target:
+        details = _qaiu_request_at_base("/v2/linkInfo", {"url": url, "pwd": access_code}, api_key, api_base)
+        detail_name, detail_kind, other = _qaiu_link_details(details)
+        download_headers.update(_qaiu_download_headers(other, detail_kind))
+        provider_name = detail_name or provider_name
+    if kind == "folder" or parse_error or (target and re.fullmatch(r"[0-9]+", target)):
+        files = _qaiu_folder_files(url, access_code, api_key, provider_name, download_headers, api_base)
+        if not files:
+            raise parse_error or ProviderError("QAIU_FILES_EMPTY")
+        _diag("aggregate_parse_result", {"provider": provider, "resultType": "folder_list", "fileCount": len(files)})
         return files
-
-    _diag("single_file_parser_started", {"provider": provider, "endpointPath": "/json/parser"}, redact_values=[access_code, api_key])
-    payload = _qaiu_request_at_base("/json/parser", {"url": url, "pwd": access_code}, api_key, api_base)
-    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-    file_info = data.get("fileInfo") if isinstance(data.get("fileInfo"), dict) else {}
-    download_url = str(data.get("directLink") or data.get("downloadUrl") or "").strip()
-    if not download_url or not _qaiu_safe_https_url(download_url):
+    if not target or not _qaiu_safe_https_url(target):
         raise ProviderError("QAIU_DOWNLOAD_URL_UNAVAILABLE")
-    name = html.unescape(str(file_info.get("fileName") or "未命名文件").strip())[:240]
+    name = html.unescape(str(info.get("fileName") or "未命名文件").strip())[:240]
     try:
-        size = max(0, int(file_info.get("size") or 0))
+        size = max(0, int(info.get("size") or 0))
     except (TypeError, ValueError):
         size = 0
-    file_id = str(data.get("shareKey") or hashlib.sha256(url.encode("utf-8")).hexdigest()[:24])[:160]
+    file_id = str(info.get("fileId") or data.get("shareKey") or hashlib.sha256(url.encode("utf-8")).hexdigest()[:24])[:160]
     result = [{"id": file_id, "name": name, "path": "/" + name, "size": size, "type": "file",
-               "downloadUrl": download_url, "backupUrl": "", "browserUrl": url,
+               "downloadUrl": target, "backupUrl": "", "browserUrl": url,
                "providerName": provider_name, "resolverType": "qaiu", "downloadHeaders": download_headers}]
     _diag("aggregate_parse_result", {"provider": provider, "resultType": "single_file_parser", "fileCount": 1,
-                                      "files": [{"id": file_id, "name": name, "size": size, "type": "file"}],
-                                      "downloadUrl": download_url}, redact_values=[access_code, api_key])
+          "files": [{"id": file_id, "name": name, "size": size}], "downloadUrl": target}, redact_values=[access_code, api_key])
     return result
 
 
 def _provider_parse(provider, url, access_code="", api_key="", api_base=None):
-    if provider == "lanzou":
-        return _lanzou_parse(url, access_code)
     if provider == "mock":
         raise ProviderError("OFFICIAL_API_UNSUPPORTED")
-    if provider == "xiaofeiji":
-        try:
-            if api_base is None:
-                return _qaiu_parse(url, access_code, api_key, provider)
-            return _qaiu_parse(url, access_code, api_key, provider, api_base)
-        except ProviderError as exc:
-            # Keep the aggregate service as the primary path. If it is
-            # temporarily unable to parse Feijipan, use the official listing
-            # so the user can still inspect the files or open the download page.
-            if str(exc) not in ("QAIU_PARSE_FAILED", "PROVIDER_UNAVAILABLE"):
-                raise
-            return _feiji_parse(url, access_code)
     if api_base is None:
         return _qaiu_parse(url, access_code, api_key, provider)
     return _qaiu_parse(url, access_code, api_key, provider, api_base)
@@ -1648,7 +1748,8 @@ def _parse_task_files(task, access_code="", api_key="", api_base=None):
     }, redact_values=[access_code, api_key])
     files = _provider_parse_configured(task.get("provider"), task.get("shareUrl"), access_code, api_key, api_base)
     task["files"] = files
-    task["resolverType"] = "qaiu" if task.get("provider") not in ("lanzou", "mock") else "official"
+    task["resolverType"] = next((x.get("resolverType") for x in files if x.get("resolverType")),
+                                "qaiu" if task.get("provider") not in ("lanzou", "mock") else "official")
     task["providerName"] = next((x.get("providerName") for x in files if x.get("providerName")),
                                  PROVIDERS.get(task.get("provider"), {}).get("label", "其他网盘"))
     unavailable = task.get("provider") != "mock" and not _has_downloadable_file(files)
@@ -2373,9 +2474,12 @@ def _resolve_button_download(handler, app, user):
     button = _find_config_button(app, user.get("id"), body.get("buttonId"))
     if not button or button.get("action") != "cloud_resolve_download" or button.get("enabled") is False:
         raise ValueError("BUTTON_UNAVAILABLE")
+    _diag("button_resolve_started", {"buttonId": button.get("id"), "buttonName": button.get("name"),
+                                    "action": button.get("action")})
     failures = []
     for line in sorted(button.get("cloudResolverLines") or [], key=lambda x: int(x.get("sort") or 0)):
         if line.get("enabled") is False: continue
+        provider = ""
         try:
             url = str(line.get("shareUrl") or "").strip()
             configured_provider = str(line.get("provider") or "").strip()
@@ -2405,6 +2509,10 @@ def _resolve_button_download(handler, app, user):
                     item["downloadUrl"] = str(item.get("directLink") or item.get("parserUrl") or "").strip()
             downloadable = [item for item in files if isinstance(item, dict) and item.get("type") != "folder" and str(item.get("downloadUrl") or "").strip()]
             if not downloadable: raise ProviderError("DOWNLOAD_URL_UNAVAILABLE")
+            requested_file = str(body.get("fileId") or "")
+            if requested_file:
+                downloadable = [item for item in downloadable if str(item.get("id") or "") == requested_file]
+                if not downloadable: raise ProviderError("DOWNLOAD_FILE_NOT_FOUND")
             public_files = []
             user_id = user.get("id")
             api_key = str(user.get("apiKey") or "").strip()
@@ -2425,12 +2533,14 @@ def _resolve_button_download(handler, app, user):
                               "createdAt": _iso(_now()), "updatedAt": _iso(_now())}
                     store.setdefault("sources", []).append(source)
                 source.update({"downloadUrl": item.get("downloadUrl") or "", "backupUrl": item.get("backupUrl") or "",
+                               "fileName": item.get("name") or "download", "fileSize": item.get("size", 0),
+                               "accessCodeEncrypted": line.get("accessCodeEncrypted") or "",
                                "downloadHeaders": item.get("downloadHeaders") or {}, "updatedAt": _iso(_now()), "status": "draft"})
                 source["resolvedAt"] = time.time()
                 # Return only the upstream URL; the client follows provider redirects
                 # and downloads directly without routing file bytes through this server.
                 direct_url = str(item.get("downloadUrl") or "").strip()
-                public_files.append({"name": str(item.get("name") or "download"),
+                public_files.append({"id": file_id, "name": str(item.get("name") or "download"),
                                      "url": direct_url,
                                      "size": item.get("size", 0),
                                      # Some QAIU 302 endpoints require the
@@ -2439,9 +2549,37 @@ def _resolve_button_download(handler, app, user):
             _save(app, store)
             return handler.send_json({"files": public_files})
         except Exception as exc:
-            failures.append({"provider": str(line.get("provider") or ""), "code": str(exc).split(":", 1)[0][:80]})
+            error_code = str(exc) if isinstance(exc, ProviderError) else "PROVIDER_INTERNAL_ERROR"
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", error_code):
+                error_code = "PROVIDER_INTERNAL_ERROR"
+            endpoint = getattr(exc, "endpoint_path", "")
+            if endpoint not in ("/v2/linkInfo", "/v2/getFileList", "/json/parser"):
+                endpoint = ""
+            failures.append({"provider": provider or str(line.get("provider") or ""),
+                             "code": error_code, "endpoint": endpoint})
     _diag("button_resolve_failed", {"buttonId": body.get("buttonId"), "failureCount": len(failures), "errors": failures})
-    return handler.send_json({"error": "所有解析线路均失败，请检查线路或稍后重试。", "code": "ALL_LINES_FAILED"}, 502)
+    codes = {row["code"] for row in failures}
+    messages = {"ACCESS_CODE_REQUIRED": "此分享需要提取码，请在按钮的解析线路中填写。",
+                "ACCESS_CODE_INVALID": "分享提取码错误，请检查后重试。",
+                "QAIU_API_KEY_INVALID": "解析服务 API Key 无效，请检查后台配置。",
+                "QAIU_API_KEY_REQUIRED": "解析服务未配置 API Key。",
+                "QAIU_QUOTA_EXHAUSTED": "解析服务额度不足，请补充额度后重试。",
+                "QAIU_UPSTREAM_BUSY": "解析服务调用网盘时返回业务繁忙（可能为转存失败），已停止自动重试，请稍后手动重试。",
+                "QAIU_FILES_EMPTY": "解析服务返回文件列表为空，未取得可下载文件；已停止重复解析。",
+                "QAIU_PARSE_FAILED": "解析服务返回解析异常，请查看该服务的解析日志。",
+                "PROVIDER_UNAVAILABLE": "连接解析服务失败或超时，请检查后台网络。",
+                "PROVIDER_BAD_RESPONSE": "解析服务返回格式异常。",
+                "QAIU_HTML_RESPONSE": "下载入口返回了网页（可能为404页），已停止下载。",
+                "QAIU_EXPECTED_REDIRECT": "解析服务未返回预期的302下载跳转。",
+                "QAIU_BAD_DOWNLOAD_URL": "解析服务返回的下载地址无效。",
+                "DOWNLOAD_FILE_NOT_FOUND": "重新解析未找到原文件，请检查分享内容。"}
+    code = next(iter(codes)) if len(codes) == 1 else "ALL_LINES_FAILED"
+    message = str(button.get("name") or "解析按钮")[:80] + "：" + messages.get(code, "解析线路失败，请检查线路设置。")
+    if failures:
+        message += "（" + "; ".join(row["provider"] + ": " + row["code"] +
+                                   (" @ " + row["endpoint"] if row["endpoint"] else "") for row in failures) + "）"
+    return handler.send_json({"error": message,
+                              "code": code, "failures": failures, "buttonId": button.get("id")}, 502)
 
 def route(handler, app, path, method, auth):
     user = auth["user"]
@@ -3048,7 +3186,7 @@ def route(handler, app, path, method, auth):
             if source.get("provider") == "lanzou" or source.get("resolverType") == "qaiu" or (not download_url and source.get("provider") not in ("mock",)):
                 try:
                     access_code = _unprotect(app, source.get("accessCodeEncrypted"))
-                    if source.get("provider") == "lanzou":
+                    if source.get("provider") == "lanzou" and source.get("resolverType") != "qaiu":
                         refreshed = _lanzou_parse(source.get("shareUrl"), access_code)
                     else:
                         refreshed = _provider_parse_configured(source.get("provider"), source.get("shareUrl"), access_code,
@@ -3068,7 +3206,6 @@ def route(handler, app, path, method, auth):
             # anonymous file URLs.
             browser_only = source.get("provider") in ("tianyi", "weiyun") and not download_url
             browser_url = str(source.get("shareUrl") or "") if browser_only else ""
-            proxy_url = _cloud_proxy_url(handler, source["id"], (user or {}).get("apiKey") or "") if download_url else ""
             task = {"id": app.new_id("crdl"), "ownerUserId": user_id, "resourceScope": "personal", "sourceId": source["id"],
                     "provider": source.get("provider", ""),
                     "resolverType": source.get("resolverType", ""), "providerName": source.get("providerName", ""),
@@ -3076,9 +3213,12 @@ def route(handler, app, path, method, auth):
                     "errorCode": "" if download_url else (("WEIYUN_LOGIN_REQUIRED" if source.get("provider") == "weiyun" else "LOGIN_REQUIRED_FOR_DOWNLOAD") if browser_only else "DOWNLOAD_URL_UNAVAILABLE"),
                     "browserOnly": browser_only, "browserUrl": browser_url,
                     "message": (("腾讯微云文件已识别，下载需要登录微云；请在官方分享页登录后选择文件下载。" if source.get("provider") == "weiyun" else "天翼云文件已识别，但下载需要登录天翼云；已打开分享页面，请转存后下载。") if browser_only else ("小飞机网盘官方直链暂时不可用，请刷新线路后重试。" if source.get("provider") == "xiaofeiji" and not download_url else "")),
-                    "downloadUrl": proxy_url, "backupUrl": proxy_url,
-                    "upstreamUrl": "" if source.get("resolverType") == "qaiu" else download_url,
-                    "upstreamBackupUrl": "" if source.get("resolverType") == "qaiu" else backup_url,
+                    # Keep the provider's signed 302 URL. The desktop client
+                    # follows redirects and downloads bytes directly; this
+                    # server never becomes a file proxy.
+                    "downloadUrl": download_url, "backupUrl": backup_url,
+                    "upstreamUrl": download_url,
+                    "upstreamBackupUrl": backup_url,
                     "createdAt": _iso(_now()), "updatedAt": _iso(_now())}
             store["downloadTasks"].insert(0, task); _save(app, store); _audit(app, user, handler, "download_start", task["id"], {"sourceId": source["id"]})
             return handler.send_json(task, 201)

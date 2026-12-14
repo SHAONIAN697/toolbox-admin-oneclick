@@ -10774,16 +10774,18 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             // doing so changes ClientSize and can repeatedly trigger resize handling.
             content.PerformLayout();
             int requiredBottom = content.Padding.Top;
+            int sequentialContentHeight = content.Padding.Top;
             foreach (Control child in content.Controls)
             {
                 if (!child.Visible) continue;
                 int logicalBottom = child.Bottom - content.AutoScrollPosition.Y;
                 requiredBottom = Math.Max(requiredBottom, logicalBottom + child.Margin.Bottom);
+                sequentialContentHeight += child.Height + child.Margin.Vertical;
             }
             int bottomPadding = audioVariant
                 ? Math.Max(48, content.Padding.Bottom + 24)
                 : Math.Max(16, content.Padding.Bottom + 12);
-            int requiredScrollBottom = requiredBottom + bottomPadding;
+            int requiredScrollBottom = Math.Max(requiredBottom, sequentialContentHeight) + bottomPadding + 8;
             bool originalVariant = !portalVariant && !tunerVariant && !studioVariant && !audioVariant && !vst76Variant && !xingguiVariant;
             bool forceAudioSectionsScroll = audioVariant && currentSections != null && currentSections.Count > 0 &&
                 !currentPage.Equals("downloads", StringComparison.OrdinalIgnoreCase) &&
@@ -10791,8 +10793,8 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             bool keepOriginalScrollContainer = originalVariant && content.Controls.Count > 0 &&
                 !currentPage.Equals("settings", StringComparison.OrdinalIgnoreCase) &&
                 !currentPage.Equals("downloads", StringComparison.OrdinalIgnoreCase);
-            bool needsVerticalScroll = keepOriginalScrollContainer || forceAudioSectionsScroll ||
-                requiredScrollBottom > content.ClientSize.Height + 2;
+            bool needsVerticalScroll = forceAudioSectionsScroll || requiredScrollBottom > content.ClientSize.Height + 2;
+            if (keepOriginalScrollContainer) needsVerticalScroll = true;
             if (needsVerticalScroll)
             {
                 if (!content.AutoScroll) content.AutoScroll = true;
@@ -10804,13 +10806,15 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                 if (content.AutoScrollMinSize != initialMinSize) content.AutoScrollMinSize = initialMinSize;
                 content.PerformLayout();
                 requiredBottom = content.Padding.Top;
+                sequentialContentHeight = content.Padding.Top;
                 foreach (Control child in content.Controls)
                 {
                     if (!child.Visible) continue;
                     int logicalBottom = child.Bottom - content.AutoScrollPosition.Y;
                     requiredBottom = Math.Max(requiredBottom, logicalBottom + child.Margin.Bottom);
+                    sequentialContentHeight += child.Height + child.Margin.Vertical;
                 }
-                requiredScrollBottom = requiredBottom + bottomPadding;
+                requiredScrollBottom = Math.Max(requiredBottom, sequentialContentHeight) + bottomPadding + 8;
                 if (forceAudioSectionsScroll || keepOriginalScrollContainer)
                     requiredScrollBottom = Math.Max(requiredScrollBottom, content.ClientSize.Height + 1);
                 Size desiredMinSize = new Size(0, requiredScrollBottom);
@@ -11400,14 +11404,15 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                     string json = PostJson(ResolveServerUrl("/api/cloud-resolver/button-download"), serializer.Serialize(new Dictionary<string, object> { { "buttonId", buttonId } }));
                     Dictionary<string, object> root = AsDict(serializer.DeserializeObject(json));
                     IList<object> files = AsList(Get(root, "files"));
-                    if (files.Count == 0) throw new InvalidOperationException(GetText(root, "error", "解析失败。"));
+                    if (files.Count == 0) throw new InvalidOperationException(json);
                     BeginInvokeIfReady(delegate
                     {
                         foreach (object raw in files)
                         {
                             Dictionary<string, object> file = AsDict(raw);
                             string url = GetText(file, "url", "");
-                            if (!String.IsNullOrWhiteSpace(url)) DownloadFile(url, SafeDownloadFileName(GetText(file, "name", "download.bin")), "", "", "", false, BuildActionDownloadKey(new Dictionary<string, object> { { "id", buttonId } }), "", false, AsStringDictionary(Get(file, "headers")));
+                            string fileKey = BuildActionDownloadKey(new Dictionary<string, object> { { "id", buttonId } }) + "|" + GetText(file, "id", GetText(file, "name", ""));
+                            if (!String.IsNullOrWhiteSpace(url)) DownloadFile(url, SafeDownloadFileName(GetText(file, "name", "download.bin")), "", "", "", false, fileKey, "", false, AsStringDictionary(Get(file, "headers")), true, buttonId, GetText(file, "id", ""));
                         }
                         status.Text = "已加入解析下载队列：" + displayName;
                     });
@@ -11428,10 +11433,14 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
         {
             string raw = (ex == null ? "" : ex.Message) ?? "";
             string code = raw.Trim();
+            string message = raw;
             try
             {
                 Dictionary<string, object> error = AsDict(serializer.DeserializeObject(raw));
                 code = GetText(error, "code", GetText(error, "error", code));
+                message = GetText(error, "error", "网盘解析失败。");
+                if (!String.IsNullOrWhiteSpace(code) && message.IndexOf(code, StringComparison.OrdinalIgnoreCase) < 0)
+                    message += "（" + code + "）";
             }
             catch
             {
@@ -11444,7 +11453,7 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                 return "当前账号网盘解析已到期，请先开通或续费网盘解析授权。";
             }
             if (String.IsNullOrWhiteSpace(raw)) return "网盘解析失败，请稍后重试。";
-            return raw;
+            return message;
         }
 
         private bool StartPackageDownload(Dictionary<string, object> item, string displayName)
@@ -12526,7 +12535,7 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             DownloadFile(url, displayName, backupUrl, backupPageUrl, customDirectory, deleteOnExit, downloadKey, "", false);
         }
 
-        private void DownloadFile(string url, string displayName, string backupUrl, string backupPageUrl, string customDirectory, bool deleteOnExit, string downloadKey, string packageGroupId, bool packagePrimary, Dictionary<string, string> downloadHeaders = null)
+        private void DownloadFile(string url, string displayName, string backupUrl, string backupPageUrl, string customDirectory, bool deleteOnExit, string downloadKey, string packageGroupId, bool packagePrimary, Dictionary<string, string> downloadHeaders = null, bool skipUrlResolution = false, string cloudButtonId = "", string cloudFileId = "")
         {
             string originalUrl = (url ?? "").Trim();
             if (String.IsNullOrWhiteSpace(originalUrl)) return;
@@ -12537,15 +12546,18 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                 : PortalText("正在解析下载地址...", "Preparing download...");
             customDirectory = (customDirectory ?? "").Trim();
             if (String.IsNullOrWhiteSpace(customDirectory)) deleteOnExit = false;
-            ThreadPool.QueueUserWorkItem(delegate { PrepareDownloadRequestWorker(originalUrl, displayName, customDirectory, deleteOnExit, backupUrl, backupPageUrl, downloadKey, packageGroupId, packagePrimary, downloadHeaders); });
+            ThreadPool.QueueUserWorkItem(delegate { PrepareDownloadRequestWorker(originalUrl, displayName, customDirectory, deleteOnExit, backupUrl, backupPageUrl, downloadKey, packageGroupId, packagePrimary, downloadHeaders, skipUrlResolution, cloudButtonId, cloudFileId); });
         }
 
-        private void PrepareDownloadRequestWorker(string originalUrl, string displayName, string customDirectory, bool deleteOnExit, string backupUrl, string backupPageUrl, string downloadKey, string packageGroupId, bool packagePrimary, Dictionary<string, string> downloadHeaders = null)
+        private void PrepareDownloadRequestWorker(string originalUrl, string displayName, string customDirectory, bool deleteOnExit, string backupUrl, string backupPageUrl, string downloadKey, string packageGroupId, bool packagePrimary, Dictionary<string, string> downloadHeaders = null, bool skipUrlResolution = false, string cloudButtonId = "", string cloudFileId = "")
         {
             DownloadPrepareResult result = new DownloadPrepareResult();
             result.OriginalUrl = originalUrl;
             result.DisplayName = displayName ?? "";
             result.DownloadKey = downloadKey ?? "";
+            result.CloudResolverDownload = skipUrlResolution;
+            result.CloudButtonId = cloudButtonId;
+            result.CloudFileId = cloudFileId;
             result.PackageGroupId = packageGroupId ?? "";
             result.PackagePrimary = packagePrimary;
             result.CustomDirectory = customDirectory;
@@ -12557,7 +12569,9 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                 : new Dictionary<string, string>(downloadHeaders, StringComparer.OrdinalIgnoreCase);
             try
             {
-                result.Download = ResolveDownloadRequest(originalUrl);
+                result.Download = skipUrlResolution
+                    ? CreateRawDownloadRequest(originalUrl, result.DisplayName, true)
+                    : ResolveDownloadRequest(originalUrl);
                 if (result.Download == null && IsHttpUrl(originalUrl))
                     result.Download = CreateRawDownloadRequest(originalUrl, result.DisplayName);
                 // BrowserOnly is only a preparation result. With a backup configured,
@@ -12677,6 +12691,9 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             DownloadTask task = new DownloadTask(download.Url, fileName, path, result.OriginalUrl);
             task.DisplayName = result.DisplayName;
             task.DownloadKey = result.DownloadKey;
+            task.CloudResolverDownload = result.CloudResolverDownload;
+            task.CloudButtonId = result.CloudButtonId;
+            task.CloudFileId = result.CloudFileId;
             task.PackageGroupId = result.PackageGroupId;
             task.PackagePrimary = result.PackagePrimary;
             task.CustomDownloadDirectory = result.CustomDirectory;
@@ -12947,6 +12964,7 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
         {
             string contentType = ((response == null ? "" : response.ContentType) ?? "").ToLowerInvariant();
             return contentType.IndexOf("text/html", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   contentType.IndexOf("application/xhtml+xml", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    contentType.IndexOf("application/json", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
@@ -13392,6 +13410,20 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                             }
                         }
                         if (ex is OperationCanceledException || task.CancelRequested) break;
+                        if (CanRefreshCloudDownload(task, ex))
+                        {
+                            try
+                            {
+                                RefreshCloudDownload(task);
+                                attempt = 1;
+                                continue;
+                            }
+                            catch (Exception refreshError)
+                            {
+                                failure = refreshError;
+                                break;
+                            }
+                        }
                         if (IsDownloadRetryStopFailure(ex))
                         {
                             task.StateText = "服务器拒绝或限流，已停止自动重试";
@@ -13399,7 +13431,7 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                             break;
                         }
                         if (String.IsNullOrWhiteSpace(task.BackupUrl) && !String.IsNullOrWhiteSpace(task.BackupPageUrl)) break;
-                        if (attempt >= MaxDownloadAttemptsPerUrl)
+                        if (attempt >= (task.CloudResolverDownload ? 2 : MaxDownloadAttemptsPerUrl))
                         {
                             task.StateText = task.UsingBackup
                                 ? "备用下载地址多次失败，准备打开备用网页"
@@ -13429,6 +13461,54 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                 task.AbortActiveRequests();
                 FinishControlledDownload(task, failure);
             });
+        }
+
+        private static bool CanRefreshCloudDownload(DownloadTask task, Exception failure)
+        {
+            if (!task.CloudResolverDownload || task.CloudRefreshCount >= 1 || task.CancelRequested ||
+                String.IsNullOrWhiteSpace(task.CloudButtonId) || String.IsNullOrWhiteSpace(task.CloudFileId)) return false;
+            WebException web = failure as WebException;
+            HttpWebResponse response = web == null ? null : web.Response as HttpWebResponse;
+            return response != null && (response.StatusCode == HttpStatusCode.Unauthorized ||
+                response.StatusCode == HttpStatusCode.Forbidden || response.StatusCode == HttpStatusCode.NotFound ||
+                response.StatusCode == HttpStatusCode.Gone);
+        }
+
+        private void RefreshCloudDownload(DownloadTask task)
+        {
+            // Spend at most one extra parse per task, even if refresh itself fails.
+            task.CloudRefreshCount++;
+            task.StateText = "直链已失效，正在重新解析（1/1）";
+            QueueDownloadTaskRowUpdate(task);
+            var json = new JavaScriptSerializer();
+            string reply = PostJson(ResolveServerUrl("/api/cloud-resolver/button-download"),
+                json.Serialize(new Dictionary<string, object> { { "buttonId", task.CloudButtonId }, { "fileId", task.CloudFileId } }));
+            Dictionary<string, object> root = AsDict(json.DeserializeObject(reply));
+            Dictionary<string, object> match = null;
+            foreach (object raw in AsList(Get(root, "files")))
+            {
+                Dictionary<string, object> file = AsDict(raw);
+                if (GetText(file, "id", "") == task.CloudFileId) { match = file; break; }
+            }
+            if (match == null || !IsHttpUrl(GetText(match, "url", "")))
+                throw new InvalidOperationException(Get(root, "error") != null ? CloudResolverErrorMessage(new Exception(reply)) : "重新解析未找到原文件，请检查分享状态。");
+            if (task.CancelRequested) throw new OperationCanceledException();
+            // A refreshed URL may serve a newer version. Discard partial ranges
+            // rather than combining bytes from different objects.
+            CleanupSegmentedPart(task);
+            if (File.Exists(task.Path)) File.Delete(task.Path);
+            task.Url = GetText(match, "url", "");
+            task.LastResolvedUrl = "";
+            task.Referer = "";
+            task.Cookies = new CookieContainer();
+            task.DownloadHeaders.Clear();
+            foreach (KeyValuePair<string, string> header in AsStringDictionary(Get(match, "headers")))
+                task.DownloadHeaders[header.Key] = header.Value;
+            task.Segmented = false;
+            task.PartPath = "";
+            task.Received = 0;
+            task.Total = -1;
+            lock (task.SegmentLock) { task.RestoredSegments.Clear(); }
         }
 
         private bool TrySwitchToBackupDownload(DownloadTask task)
@@ -13463,12 +13543,12 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             return true;
         }
 
-        private DownloadRequest CreateRawDownloadRequest(string url, string displayName)
+        private DownloadRequest CreateRawDownloadRequest(string url, string displayName, bool skipUrlResolution = false)
         {
             string value = (url ?? "").Trim();
             if (!IsHttpUrl(value)) return null;
-            string fileName = FileNameFromUrl(value);
-            if (!IsUsefulDownloadFileName(fileName)) fileName = SafeDownloadFileName(displayName);
+            string fileName = skipUrlResolution ? SafeDownloadFileName(displayName) : FileNameFromUrl(value);
+            if (!skipUrlResolution && !IsUsefulDownloadFileName(fileName)) fileName = SafeDownloadFileName(displayName);
             if (String.IsNullOrWhiteSpace(fileName)) fileName = "download.exe";
             return new DownloadRequest
             {
@@ -13531,6 +13611,8 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
                                 QueueDownloadTaskRowUpdate(task);
                             }
                         }
+                        if (total >= 0 && received != total)
+                            throw new EndOfStreamException("下载内容长度与服务器响应不一致，请重试。");
                     }
                 }
             }
@@ -13573,6 +13655,13 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             SegmentedDownloadPlan plan;
             if (!TryCreateSegmentedDownloadPlan(task, out plan))
             {
+                if (task.CloudResolverDownload)
+                {
+                    task.StateText = "正在使用直连下载";
+                    QueueDownloadTaskRowUpdate(task);
+                    DownloadFileSingleConnection(task, attempt);
+                    return;
+                }
                 task.StateText = "服务器不支持32线程分片";
                 QueueDownloadTaskRowUpdate(task);
                 throw new InvalidOperationException("服务器不支持 Range 分片下载，无法使用32线程下载。");
@@ -14189,6 +14278,7 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             string message = ex == null ? "" : (ex.Message ?? "");
             return message.IndexOf("(403)", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    message.IndexOf("(429)", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   message.IndexOf("返回了网页", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    message.IndexOf("限流", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    message.IndexOf("拒绝", StringComparison.OrdinalIgnoreCase) >= 0;
         }
@@ -14280,7 +14370,9 @@ ActionInfo = new ActionInfo { ItemId = GetText(item, "id", ""), Action = action,
             }
             else
             {
-                status.Text = PortalText("下载失败，请检查网络或文件地址。", "Download failed. Please check the network or file URL.");
+                status.Text = task.CloudResolverDownload
+                    ? "下载失败：" + CleanDownloadError(failure.Message)
+                    : PortalText("下载失败，请检查网络或文件地址。", "Download failed. Please check the network or file URL.");
             }
             AddDownloadRecord(task.FileName, task.OriginalUrl, File.Exists(task.Path) ? task.Path : "", PortalText("下载失败", "Failed"), CleanDownloadError(failure.Message) + "；已多次自动续传重试。", task.DeleteOnExit);
             RemoveActiveDownload(task);
@@ -21446,6 +21538,9 @@ double scale = Math.Min((double)iconBox / Math.Max(1, IconImage.Width), (double)
 
         private sealed class DownloadPrepareResult
         {
+            public bool CloudResolverDownload;
+            public string CloudButtonId = "";
+            public string CloudFileId = "";
             public string OriginalUrl = "";
             public string DisplayName = "";
             public DownloadRequest Download;
@@ -21523,6 +21618,10 @@ double scale = Math.Min((double)iconBox / Math.Max(1, IconImage.Width), (double)
 
         private sealed class DownloadTask
         {
+            public bool CloudResolverDownload;
+            public string CloudButtonId = "";
+            public string CloudFileId = "";
+            public int CloudRefreshCount;
             public readonly string Id;
             public string Url;
             public readonly string OriginalUrl;
@@ -21538,7 +21637,7 @@ double scale = Math.Min((double)iconBox / Math.Max(1, IconImage.Width), (double)
             public string PackageGroupId = "";
             public bool PackagePrimary;
             public bool UsingBackup;
-            public readonly CookieContainer Cookies = new CookieContainer();
+            public CookieContainer Cookies = new CookieContainer();
             public readonly ManualResetEvent PauseEvent = new ManualResetEvent(true);
             public volatile bool CancelRequested;
             public volatile HttpWebRequest ActiveRequest;

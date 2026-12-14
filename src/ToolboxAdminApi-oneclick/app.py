@@ -2698,7 +2698,7 @@ def _cloud_proxy_download_url(base_url, source_id, api_key):
 
 
 def _rewrite_cloud_download_sources(cfg, user_id, base_url=""):
-    """Expose cloud resources through the server proxy so provider hotlink guards stay server-side."""
+    """Expose resolved hotlinks directly; keep the server out of file bytes."""
     if not cloud_resolver:
         return
     user = find_user_by_id(user_id) or {}
@@ -2729,17 +2729,32 @@ def _rewrite_cloud_download_sources(cfg, user_id, base_url=""):
         urls = []
         original_target = str(button.get("download_url") or button.get("url") or button.get("target") or "").strip()
         primary_source_ids = {str(row.get("id")) for row in source_rows if row.get("isPrimary")}
-        weiyun_browser_only = all(row.get("provider") == "weiyun" and not (row.get("downloadUrl") or "").strip() for row in source_rows)
+        resolve_action = button.get("action") == "cloud_resolve_download"
+        weiyun_browser_only = not resolve_action and all(row.get("provider") == "weiyun" and not (row.get("downloadUrl") or "").strip() for row in source_rows)
         for row in source_rows:
-            # Tianyi's public share API cannot provide an anonymous file URL.
-            # Xiaofeiji can issue a short-lived direct URL at download time, so
-            # keep it behind the local proxy even when the stored URL is empty.
-            if row.get("provider") in ("tianyi", "weiyun") and not (row.get("downloadUrl") or "").strip():
+            # Preserve historical ordinary share buttons. Resolver buttons
+            # refresh their source through button-download on every click.
+            if not resolve_action and row.get("provider") in ("tianyi", "weiyun") and not (row.get("downloadUrl") or "").strip():
                 share_url = str(row.get("shareUrl") or "").strip()
                 if share_url:
                     urls.append(share_url)
                     continue
+            # QAIU returns a short-lived signed 302 URL. Keep that URL in the
+            # client manifest so the desktop downloader follows the upstream
+            # redirect directly; do not route file bytes through this server.
+            is_qaiu_source = (resolve_action or row.get("resolverType") == "qaiu" or
+                              row.get("provider") in getattr(cloud_resolver, "QAIU_LEGACY_CLOUD_PROVIDERS", set()))
+            if is_qaiu_source:
+                # A missing/expired QAIU hotlink must be refreshed through the
+                # cloud_resolve_download action. Never turn an old cache row
+                # into the local file-proxy URL.
+                direct_url = str(row.get("downloadUrl") or "").strip()
+                if direct_url:
+                    urls.append(direct_url)
+                continue
             urls.append(_cloud_proxy_download_url(base_url, row["id"], api_key))
+        if not urls:
+            return
         if original_target and original_target not in urls and not primary_source_ids:
             urls.insert(0, original_target)
         manual_backups = button.get("backup_urls") if isinstance(button.get("backup_urls"), list) else []
@@ -2972,7 +2987,7 @@ def _refresh_cloud_download_source(source, store, resolver, force=False):
             return source
         try:
             access_code = resolver._unprotect(_app_context(), source.get("accessCodeEncrypted"))
-            if provider == "lanzou":
+            if provider == "lanzou" and source.get("resolverType") != "qaiu":
                 files = resolver._lanzou_parse(source.get("shareUrl"), access_code)
             else:
                 api_key = resolver._qaiu_api_key(_app_context(), store)
@@ -3080,7 +3095,7 @@ def proxy_cloud_download(handler):
                             request_headers[key] = value
                     if handler.headers.get("Range"):
                         request_headers["Range"] = handler.headers.get("Range")
-                    if candidate.get("provider") == "lanzou":
+                    if candidate.get("provider") == "lanzou" and candidate.get("resolverType") != "qaiu":
                         upstream = resolver.lanzou_download_response(target_url, headers=request_headers, timeout=60, method=request_method)
                     elif candidate.get("resolverType") == "qaiu":
                         upstream = resolver.qaiu_download_response(target_url, headers=request_headers, timeout=60, method=request_method)
